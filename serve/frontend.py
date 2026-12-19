@@ -51,7 +51,9 @@ class ChatTemplate:
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
-        self.template = env.from_string(self.source)
+        # Qwen4's template marks the assistant's text with transformers' {% generation %} block (for the assistant-token mask),
+        # which plain Jinja does not know: the tags go, their content stays, the rendered text is the same
+        self.template = env.from_string(re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", self.source))
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -142,12 +144,17 @@ EFFORT_DEEPSEEK = {"none": None, "off": None, "minimal": None, "disabled": None,
 _EFFORT_QWEN = dict(EFFORT)
 _NUMERIC_EFFORT = False
 
+# Qwen4 (Qwen4-35B-A3B, the config's "family": "qwen4"): its template takes xhigh, high (its default), low and off; medium is
+# not one of them, so it reads as high, the template's own middle level
+EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+                "low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER)."""
     global _NUMERIC_EFFORT
     EFFORT.clear()
-    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else _EFFORT_QWEN)
+    EFFORT.update(EFFORT_DEEPSEEK if family == "deepseek41" else EFFORT_QWEN4 if family == "qwen4" else _EFFORT_QWEN)
     _NUMERIC_EFFORT = family == "deepseek41"
 
 
@@ -1090,6 +1097,43 @@ def parse_tool_call(body: str, schema: dict | None = None, notes: list | None = 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
+_CLOSING_TAGS = ("</tool_call>", "</function>", "</parameter>", "</think>")
+_CLOSING_HOLD = _CLOSING_TAGS[:3]   # held in an answer; `</think>` only after thinking, as THINK_END itself (after_think)
+
+
+def _closing_tag_stub(text: str) -> bool:
+    """Is `text` only whitespace and the first characters of a closing tag ("</", "</tool", "</function>")?"""
+    s = text.strip()
+    return len(s) >= 2 and any(tag.startswith(s) for tag in _CLOSING_TAGS)
+
+
+class _NameAliases(dict):
+    """OutputParser.aliases: the exact aliases (a spelling -> the declared name), and on a miss the spelling with its
+    case folded, when that names exactly one declared tool (`Bash` for a declared `bash`).  `in`, `get` and `[]`
+    answer both; iterating gives the exact aliases only."""
+
+    def __init__(self, exact: dict, folded: dict):
+        super().__init__(exact)
+        self.folded = folded
+
+    def _fold(self, key):
+        return self.folded.get(key.casefold()) if isinstance(key, str) else None
+
+    def __contains__(self, key):
+        return dict.__contains__(self, key) or self._fold(key) is not None
+
+    def __getitem__(self, key):
+        if dict.__contains__(self, key):
+            return dict.__getitem__(self, key)
+        name = self._fold(key)
+        if name is None:
+            raise KeyError(key)
+        return name
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -1124,8 +1168,16 @@ class OutputParser:
         for name in self.schemas:
             if isinstance(name, str) and "__" in name:
                 aliases.setdefault(name.replace("__", "_"), set()).add(name)
-        self.aliases = {alias: next(iter(names)) for alias, names in aliases.items()
-                        if len(names) == 1 and alias not in self.schemas}
+        exact = {alias: next(iter(names)) for alias, names in aliases.items()
+                 if len(names) == 1 and alias not in self.schemas}
+        # A declared tool (or one of its aliases) written in another case is that tool, under the name the request
+        # declared: OpenCode declares `bash`, `edit`, ..., and Qwen4 sometimes writes `<function=Bash>` the way other
+        # agents name it.  Only when the case-folded spelling names exactly one declared tool; an exact name or alias
+        # always wins.
+        folded = {}
+        for spelling, name in [(n, n) for n in self.schemas if isinstance(n, str)] + list(exact.items()):
+            folded.setdefault(spelling.casefold(), set()).add(name)
+        self.aliases = _NameAliases(exact, {k: next(iter(v)) for k, v in folded.items() if len(v) == 1})
         self.unread = 0              # #3441: `<tool_call>` blocks that opened like a call and were returned as text
         self.unread_names: list[str] = []   # the names (first few) of those that named a tool the request did not declare
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
@@ -1324,16 +1376,57 @@ class OutputParser:
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
-        thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
-        or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
+        thinking: written right after an OPENING quote or backtick and followed by anything but a line break, as in
+        `</think>` or "</think>...", or closed by the same quote right after it.  A quote that closes a sentence
+        (`...number only."</think>2`) is no quoting of the tag: GLM ends short reasoning that way and answers on the
+        same line, which the old test kept as reasoning, leaving the answer empty.  None while the character after the
         tag has not arrived."""
+        head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
-        if before not in ('"', "'", "`"):
-            return False
         after = self.buf[i + len(THINK_END):]
+        if before not in ('"', "'", "`"):
+            # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
+            # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
+            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+                if not after.strip():
+                    return None
+                return after.lstrip().startswith("`")
+            return False
+        # #5605: a quote that CLOSES a sentence ("... said "Reply with the number only."" + tag + answer) is not the opening of a quotation the tag
+        # is in: a quote right after a non-space character (a full stop, a letter) closes one.  A quote after a space, a bracket, an `=` or at the
+        # start of a line opens one, as in `returns "</think>`.
+        # The closing-quote rule comes first: a reasoning that ends on a quoted value while the answer opens with the same quote
+        # (`KEY = "x"` + tag + `"x"`; a ``` line that closes the open fence, then a new fence) is a real end, not the tag in a pair
+        # of quotes.  A run of quotes or backticks is judged by the character before the run; a double quote that is the line's
+        # second (fourth...) closes whatever comes before it, as in `PARAM_START = "<parameter="` and `"header:"`.  #8084: so does a
+        # backtick right after text that closes the line's inline code, as in `` `this.sound.tearOff();` ``.
         if not after:
             return None
-        return after[0] not in "\r\n"
+        run = len(head) - len(head.rstrip(before))
+        prev = head[-run - 1:-run] if len(head) > run else ""
+        *done, last = head.split("\n")
+        fence, ticks = self.fence, self.ticks
+        for line in done:                            # lines not yet tracked: the fence and the open span as _track will find them
+            s = line.lstrip()
+            if fence:
+                fence = "" if len(s) - len(s.lstrip(fence[0])) >= len(fence) else fence
+            elif s[:3] in ("```", "~~~") and (s[0] * 3) not in s[3:]:
+                fence = s[0] * (len(s) - len(s.lstrip(s[0])))
+            elif not s:
+                ticks = 0
+            elif ticks % 2:
+                ticks = (ticks + line.count("`")) % 2
+            else:
+                ticks = 1 if line.count("`") % 2 and line[line.rfind("`") + 1:].strip()[:1] in ("", "<") else 0
+        fence_close = before == "`" and run >= 3 and not last[:-run].strip() and fence[:1] == "`" and run >= len(fence)
+        pair_closed = before == '"' and last.count('"') % 2 == 0
+        # a span that ends in a space (`` `x = 1 ` ``) closes too, unless the tag is followed by the same backtick: then the
+        # backtick before it opens a quotation of the tag (`use `` + tag + `` here`, `then ` + tag + `` ` ``)
+        code_closed = (before == "`" and run < 3 and not fence and (ticks + last.count("`")) % 2 == 0 and prev
+                       and (not prev.isspace() or after[:1] != before))
+        if fence_close or pair_closed or code_closed or (prev and not prev.isspace() and prev not in "([{<=:,;"):
+            return False
+        return after[0] not in "\r\n"                # an opening quote: "</think>" / `</think>` and the like are quotes
 
     def _stray_think_at(self) -> int:
         """#4077: where self.buf has a `</think>` at the start of a line, in the answer of a turn whose reasoning
@@ -1645,7 +1738,9 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.after_think else (CALL_START,))
+                    # _CLOSING_TAGS: the start of a closing tag waits for the next characters, so a reply that ends on one
+                    # ("\n</" after its calls) can drop it at finish() instead of having already sent it
+                    j = len(self.buf) - self._hold(self.buf, ((CALL_START, THINK_END) if self.after_think else (CALL_START,)) + _CLOSING_HOLD)
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
@@ -1850,6 +1945,11 @@ class OutputParser:
             return out
         if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
             self.buf, self.state = "", "content"
+        if self.state == "content" and _closing_tag_stub(self.buf):
+            # Qwen4 through OpenCode: after its calls a reply ended on "\n</", the start of a closing tag it never wrote out.
+            # Held as a possible tag, it came out here as the answer's last text (a lone "</" in the chat); an answer never
+            # ends on a bare closing tag's first characters, so it is dropped
+            self.buf = ""
         if self.buf:
             # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
