@@ -1486,6 +1486,8 @@ class StrataEngine:
         kp = sampling.get("_strata_keep")
         if isinstance(kp, int) and not isinstance(kp, bool) and kp > 0:
             keys += f" keep={kp}"
+        elif isinstance(kp, list) and kp and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in kp):
+            keys += " keep=" + ",".join(str(x) for x in sorted(set(kp))[:16])   # an engine that takes a list (multi_keep)
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
         ik = sampling.get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
@@ -5145,6 +5147,26 @@ class Service:
 
     KEEP_MIN = 1024          # cache_keep: a breakpoint closer to the prompt's start than this is not worth a checkpoint
     KEEP_TAIL = 8            # ... nor one this close to the prompt's last turn (the engine checkpoints there anyway)
+    multi_keep = False       # the engine takes keep=N,M,... (startup: its binary has the text "keep=N,M")
+
+    def turn_keeps(self, ids: list[int]) -> list[int]:
+        """Anthropic requests, for an engine that takes several keep= points: two message boundaries beside the client's
+        breakpoint (cache_keep).  Where the first non-system message starts - the end of the system prompt and tools,
+        which Qwen 4's template puts after its own short effort turn, so the engine's first-message checkpoint misses
+        it - lets a new session's first safety check (or any prompt with the same system prompt) start from it; and
+        where the last user message starts.  [] for a tokenizer without Qwen's <|im_start|>role tokens."""
+        try:
+            user = self.tok.encode("<|im_start|>user\n", parse_special=True)
+            system = self.tok.encode("<|im_start|>system\n", parse_special=True)
+        except Exception:                       # noqa: BLE001 - a hint only
+            return []
+        if len(user) != 3 or len(system) != 3 or user[0] != system[0] or user[0] != StrataEngine.TURN_ID:
+            return []
+        turn = user[0]
+        last_turn = len(ids) - 1 - ids[::-1].index(turn) if turn in ids else len(ids)
+        first = next((i for i in range(1, len(ids) - 1) if ids[i] == turn and ids[i + 1] != system[1]), None)
+        last_user = next((i for i in range(len(ids) - 2, 0, -1) if ids[i] == turn and ids[i + 1] == user[1]), None)
+        return sorted({k for k in (first, last_user) if k is not None and self.KEEP_MIN <= k <= last_turn - self.KEEP_TAIL})
 
     def cache_keep(self, req: dict, tools, ids: list[int]) -> int | None:
         """The prompt position of an Anthropic request's last cache breakpoint ("cache_control") that is worth a
@@ -8213,7 +8235,11 @@ def make_handler(svc: Service):
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             keep = svc.cache_keep(req, tools, ids)
-            if keep:
+            if svc.multi_keep:                               # the engine takes a list: the message boundaries as well
+                keeps = sorted(set(svc.turn_keeps(ids) + ([keep] if keep else [])))
+                if keeps:
+                    req["_strata_keep"] = keeps
+            elif keep:
                 req["_strata_keep"] = keep
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
@@ -9359,6 +9385,14 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             effort_end = effort_end_args(cfg, exe, tok)  # #458
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
+        try:                                            # an engine that takes keep=N,M,... (several checkpoints a read)
+            with open(engine_binary(exe, cfg), "rb") as f:
+                Service.multi_keep = b"keep=N,M" in f.read()
+        except OSError:
+            Service.multi_keep = False
+        if Service.multi_keep:
+            print("[strata] the engine takes several keep= points: Anthropic requests also checkpoint where the system "
+                  "prompt ends and where the last user message starts", flush=True)
         from serve import replicas as rp
         try:
             groups = rp.gpu_groups(cfg)
