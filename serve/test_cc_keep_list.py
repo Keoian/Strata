@@ -74,6 +74,12 @@ class KeepList(unittest.TestCase):
                                       KEEP_MIN=1024, KEEP_TAIL=8)
         self.assertEqual(Service.turn_keeps(other, list(range(5000))), [])
 
+    def test_close_points_merge(self):
+        svc = types.SimpleNamespace(KEEP_TAIL=Service.KEEP_TAIL)
+        self.assertEqual(Service.merge_keeps(svc, [21684, 21682]), [21684])      # breakpoint 2 tokens before the boundary
+        self.assertEqual(Service.merge_keeps(svc, [30215, 1500, 30171]), [1500, 30171, 30215])   # 44 apart: both stay
+        self.assertEqual(Service.merge_keeps(svc, [5000, 2000, 2000]), [2000, 5000])
+
     def test_keys(self):
         self.assertIn(" keep=1100,30000", StrataEngine.sampling_keys({"_strata_keep": [30000, 1100, 30000]}))
         self.assertIn(" keep=4321", StrataEngine.sampling_keys({"_strata_keep": 4321}))

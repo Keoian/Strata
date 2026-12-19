@@ -5149,6 +5149,18 @@ class Service:
     KEEP_TAIL = 8            # ... nor one this close to the prompt's last turn (the engine checkpoints there anyway)
     multi_keep = False       # the engine takes keep=N,M,... (startup: its binary has the text "keep=N,M")
 
+    def merge_keeps(self, points: list[int]) -> list[int]:
+        """keep= points in order, one of any that lie within KEEP_TAIL of each other (the later one: a message boundary
+        rather than the client's breakpoint right before it, as on Claude Code's main loop, where the system prompt's last
+        block carries the breakpoint two tokens before the first user message): each costs a checkpoint of its own."""
+        out = []
+        for p in sorted(set(points)):
+            if out and p - out[-1] <= self.KEEP_TAIL:
+                out[-1] = p
+            else:
+                out.append(p)
+        return out
+
     def turn_keeps(self, ids: list[int]) -> list[int]:
         """Anthropic requests, for an engine that takes several keep= points: two message boundaries beside the client's
         breakpoint (cache_keep).  Where the first non-system message starts - the end of the system prompt and tools,
@@ -8236,7 +8248,7 @@ def make_handler(svc: Service):
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             keep = svc.cache_keep(req, tools, ids)
             if svc.multi_keep:                               # the engine takes a list: the message boundaries as well
-                keeps = sorted(set(svc.turn_keeps(ids) + ([keep] if keep else [])))
+                keeps = svc.merge_keeps(svc.turn_keeps(ids) + ([keep] if keep else []))
                 if keeps:
                     req["_strata_keep"] = keeps
             elif keep:
