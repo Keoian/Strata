@@ -36,6 +36,7 @@ import codecs
 import ctypes
 import json
 import math
+import bisect
 import os
 import queue
 import re
@@ -60,7 +61,8 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (CACHE_MARK, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+                            cache_breakpoints_marked,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -1479,6 +1481,11 @@ class StrataEngine:
         # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
+        # the client's last cache breakpoint as a prompt position (Service.cache_keep, Anthropic requests): the engine
+        # takes a checkpoint there too, so a later request that shares the prompt up to it starts from it
+        kp = sampling.get("_strata_keep")
+        if isinstance(kp, int) and not isinstance(kp, bool) and kp > 0:
+            keys += f" keep={kp}"
         # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
         ik = sampling.get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
@@ -3979,10 +3986,13 @@ class ByteTokenizer:
                 i += 1
         return out, marks
 
+    def token_bytes(self, t):
+        return self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
+
     def decode(self, ids, errors="replace"):
         raw = bytearray()
         for t in ids:
-            raw += self.SPECIALS[t - 256].encode() if t >= 256 else bytes([t])
+            raw += self.token_bytes(t)
         return raw.decode("utf-8", errors=errors)
 
 
@@ -4864,6 +4874,10 @@ class Service:
                 if req.get("reasoning_effort") in (None, "") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
+            elif "thinking" not in req and not self.anthropic_think_unasked:
+                # "anthropic_thinking": "on_request": a request without "thinking" does not think, as in Anthropic's
+                # API (Claude Code's auto-mode safety check and session titles); the default effort is not filled in
+                pass
             elif not req.get("thinking") and not req.get("output_config"):
                 if effort == "none":
                     req["thinking"] = {"type": "disabled"}
@@ -5128,6 +5142,69 @@ class Service:
             return self.prompts.encode(prompt, plain, store)
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
+
+    KEEP_MIN = 1024          # cache_keep: a breakpoint closer to the prompt's start than this is not worth a checkpoint
+    KEEP_TAIL = 8            # ... nor one this close to the prompt's last turn (the engine checkpoints there anyway)
+
+    def cache_keep(self, req: dict, tools, ids: list[int]) -> int | None:
+        """The prompt position of an Anthropic request's last cache breakpoint ("cache_control") that is worth a
+        checkpoint of its own, or None.  The engine checkpoints a read at its last turn (<|im_start|>) and every
+        FNX_CKPT_EVERY tokens; a recurrent (delta-net) model can resume a cached prefix only at a checkpoint.  Claude
+        Code's auto-mode safety check sends a ~30K-token system prompt, then one user message (the transcript, one
+        cache_control per entry, then an instruction): with no checkpoint between the system prompt and the
+        instruction, every check read ~14K tokens again.  The client's breakpoints mark the prefixes it will send again,
+        so the last one (if it is not right at the end) becomes the engine's keep= point.  `tools` as the request is
+        rendered (None for tool_choice none); `ids` the prompt prepare() encoded."""
+        if getattr(self.tok, "token_bytes", None) is None:
+            return None                         # a tokenizer that cannot give its tokens' bytes: no position to give
+        try:
+            marked, n = cache_breakpoints_marked(req)
+            if not n or len(ids) < 2 * self.KEEP_MIN:
+                return None
+            messages, mtools, kw = anthropic_to_messages(marked, self.anthropic_think_unasked)
+            if images_of(messages):
+                return None                     # pictures expand into many tokens: positions are not the text's
+            lit, lit_tools, changed = mark_think_literals(messages, mtools if tools is not None else None, self.literals)
+            text = self.render_prompt(lit, lit_tools, kw)
+            if changed:
+                text, _ = unmark_think_literals(text, self.literals)
+            pieces = text.split(CACHE_MARK)
+            offsets, at = [], 0
+            for piece in pieces[:-1]:
+                at += len(piece.encode("utf-8"))
+                offsets.append(at)
+            tb = self.tok.token_bytes
+            # the token boundaries: cum[k] = bytes before token k; the prompt must be the marked text without the marks
+            cum, total = [0], 0
+            for t in ids:
+                total += len(tb(t))
+                cum.append(total)
+            # the marks are good up to where the marked text and the prompt first differ (a template that trims a
+            # message's trailing whitespace keeps the whitespace in front of a mark written after it)
+            clean = "".join(pieces).encode("utf-8")
+            real = b"".join(tb(t) for t in ids)
+            same = min(len(clean), len(real))
+            if clean[:same] != real[:same]:
+                lo, hi = 0, same                # clean[:lo] == real[:lo], clean[:hi] != real[:hi]
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    if clean[lo:mid] == real[lo:mid]:
+                        lo = mid
+                    else:
+                        hi = mid
+                same = lo
+            offsets = [o for o in offsets if o <= same]
+            turn = StrataEngine.TURN_ID
+            last_turn = len(ids) - 1 - ids[::-1].index(turn) if turn in ids else len(ids)
+            best = None
+            for off in offsets:
+                k = bisect.bisect_right(cum, off) - 1      # the last token boundary at or before the mark
+                if self.KEEP_MIN <= k <= last_turn - self.KEEP_TAIL:
+                    best = k if best is None else max(best, k)
+            return best
+        except Exception as e:                  # noqa: BLE001 - a hint only: the request goes on without it
+            print(f"[strata] cache breakpoint not placed: {type(e).__name__}: {e}", flush=True)
+            return None
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -6619,6 +6696,14 @@ def structured_chunks(chunks, validator):
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
+THINKING_SIGNATURE = "strata-local-no-signature"   # a thinking block's signature: Strata signs nothing, but never ""
+
+
+def anthropic_tool_id(call_id: str) -> str:
+    """A tool call's id in Anthropic's form (toolu_...); the parser names them call_... (OpenAI's form)."""
+    return "toolu_" + call_id[5:] if isinstance(call_id, str) and call_id.startswith("call_") else call_id
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
@@ -6628,6 +6713,14 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
+
+    def closing():
+        # Anthropic ends a thinking block with its signature (a signature_delta); this server has no signature to give,
+        # so a fixed placeholder, never empty: clients that check for one, or send the block back, keep working
+        if open_kind == "thinking":
+            yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                          "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}}
+        yield close()
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, declared_only=True):
@@ -6651,12 +6744,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
-                    yield close()
+                    yield from closing()
                 index += 1
                 open_kind = want
                 block = {"thinking": {"type": "thinking", "thinking": "", "signature": ""},
                          "text": {"type": "text", "text": ""},
-                         "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
+                         "tool_use": {"type": "tool_use", "id": anthropic_tool_id(ev.call.id) if ev.call else "", "name":
                                       ev.call.name if ev.call else "", "input": {}}}[want]
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
@@ -6673,7 +6766,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     "type": "input_json_delta", "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}}
         else:
             if open_kind is not None:
-                yield close()
+                yield from closing()
+                open_kind = None
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
@@ -6706,6 +6800,8 @@ def anthropic_collect(events) -> dict:
                 b["text"] += d["text"]
             elif d["type"] == "thinking_delta":
                 b["thinking"] += d["thinking"]
+            elif d["type"] == "signature_delta":
+                b["signature"] = d["signature"]
             else:                                  # input_json_delta pieces: parsed when complete
                 b["_json"] = b.get("_json", "") + d["partial_json"]
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
@@ -8102,6 +8198,7 @@ def make_handler(svc: Service):
 
         def _anthropic(self, req):
             svc.load()
+            req.pop("_strata_keep", None)                    # the server's own key (cache_keep), never a client's
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
@@ -8115,6 +8212,9 @@ def make_handler(svc: Service):
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            keep = svc.cache_keep(req, tools, ids)
+            if keep:
+                req["_strata_keep"] = keep
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
             events = self._capture(events, "anthropic")

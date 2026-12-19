@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -652,6 +653,53 @@ def pin_billing_stamp(system: str) -> str:
                 tail = v + len(".".join(parts[:3])) + 1
                 s[tail:end] = "f" * (end - tail)
     return "".join(s)
+
+
+CACHE_MARK = "\U000F8FF0"    # a private-use character: where a block with cache_control ends (cache_breakpoints_marked)
+
+
+def cache_breakpoints_marked(req: dict) -> tuple[dict, int]:
+    """A deep copy of an Anthropic request with CACHE_MARK written at the end of every text block (system or message)
+    and tool result that carries "cache_control", and how many were written.  Rendering the copy shows where the
+    client's cache breakpoints fall in the prompt (Service.cache_keep).  A request that already holds the character
+    gets no marks (0): its positions could not be told apart."""
+    if CACHE_MARK in json.dumps(req, ensure_ascii=False):
+        return req, 0
+    req = copy.deepcopy(req)
+    n = 0
+
+    def mark_text(block):
+        nonlocal n
+        if isinstance(block, dict) and block.get("type") in (None, "text") and isinstance(block.get("text"), str):
+            block["text"] += CACHE_MARK
+            n += 1
+            return True
+        return False
+
+    system = req.get("system")
+    if isinstance(system, list):
+        for b in system:
+            if isinstance(b, dict) and b.get("cache_control"):
+                mark_text(b)
+    for m in req.get("messages") or []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not (isinstance(b, dict) and b.get("cache_control")):
+                continue
+            if b.get("type") == "tool_result":
+                inner = b.get("content")
+                if isinstance(inner, str):
+                    b["content"] = inner + CACHE_MARK
+                    n += 1
+                elif isinstance(inner, list):
+                    for part in reversed(inner):
+                        if mark_text(part):
+                            break
+            else:
+                mark_text(b)
+    return req, n
 
 
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
